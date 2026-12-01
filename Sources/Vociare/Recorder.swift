@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreAudio
 import FluidAudio
+import os
 
 /// Captures the default microphone into memory and reports its level for the overlay.
 @MainActor
@@ -9,13 +10,30 @@ final class Recorder {
     private var format: AVAudioFormat?
     private var configurationObserver: NSObjectProtocol?
     private let buffer = SampleBuffer()
+    private let logger = Logger(subsystem: "me.ecamel.vociare", category: "Recorder")
     // Turning voice processing on takes over a second, so its engine is set up in the background
-    // and kept between recordings.
+    // and kept between recordings, except with Bluetooth audio (see `keepsVoiceEngine`).
     private var voiceEngine: VoiceEngine?
     private var preparingVoiceEngine = false
 
     var voiceProcessing = false {
         didSet { voiceProcessing ? prepareVoiceEngine() : (voiceEngine = nil) }
+    }
+
+    init() {
+        // Plugging in or switching headphones must drop or rebuild the kept engine before the next dictation.
+        for selector in [kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice] {
+            var address = AudioObjectPropertyAddress(
+                mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main) {
+                [weak self] _, _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.voiceProcessing, self.engine == nil else { return }
+                    self.prepareVoiceEngine()
+                }
+            }
+            if status != noErr { logger.error("Can't follow audio device changes: OSStatus \(status, privacy: .public)") }
+        }
     }
 
     /// `onReady` fires with the first captured audio.
@@ -32,14 +50,23 @@ final class Recorder {
         }
         buffer.reset()
         let tap = Tap(buffer: buffer, onReady: onReady, onLevel: onLevel)
-        format = try tap.install(on: engine.inputNode)
+        do {
+            format = try tap.install(on: engine.inputNode)
+        } catch {
+            // No stop follows a failed start, so this is the last chance to drop an engine Bluetooth audio can't keep.
+            if voiceProcessing { prepareVoiceEngine() }
+            throw error
+        }
         do {
             try engine.start()
         } catch {
             // The voice engine is kept for the next try, where a second tap on its node would raise an exception;
-            // it's rebuilt then, in case its state is what failed.
+            // it's rebuilt, in case its state is what failed.
             engine.inputNode.removeTap(onBus: 0)
-            if voiceProcessing { voiceEngine = nil }
+            if voiceProcessing {
+                voiceEngine = nil
+                prepareVoiceEngine()
+            }
             throw error
         }
         // Voice processing's aggregate device can reconfigure right after start, and a device can change
@@ -85,27 +112,64 @@ final class Recorder {
     }
 
     private func prepareVoiceEngine() {
+        guard Self.keepsVoiceEngine else {
+            voiceEngine = nil
+            return
+        }
         let device = Self.defaultInputDevice()
-        guard !preparingVoiceEngine, voiceEngine?.device != device else { return }
+        // While recording, the stop prepares it.
+        guard engine == nil, !preparingVoiceEngine, voiceEngine?.device != device else { return }
         preparingVoiceEngine = true
         Task {
             let prepared = await Task.detached { try? VoiceEngine(device: device) }.value
             preparingVoiceEngine = false
-            if voiceProcessing, voiceEngine?.device != device { voiceEngine = prepared }
+            // While recording, `start()` may have cached a newer engine: the stop prepares again anyway.
+            guard voiceProcessing, engine == nil else { return }
+            if Self.keepsVoiceEngine, Self.defaultInputDevice() == device {
+                // A dictation in the meantime may have left one that works.
+                if voiceEngine?.device != device { voiceEngine = prepared }
+            } else {
+                // The devices changed while it was being built, and that call found `preparingVoiceEngine` set.
+                prepareVoiceEngine()
+            }
         }
+    }
+
+    /// Bluetooth headphones drop to mono 16 kHz while a voice processing engine exists, even an idle one
+    /// on another microphone, so music sounds muffled: with Bluetooth audio the engine lives only during a dictation.
+    private static var keepsVoiceEngine: Bool {
+        !mayBeBluetooth(defaultInputDevice()) && !mayBeBluetooth(defaultDevice(kAudioHardwarePropertyDefaultOutputDevice))
     }
 
     /// False on a Mac with no microphone, such as a Mac mini or a closed laptop with none plugged in.
     static var hasInputDevice: Bool { defaultInputDevice() != kAudioObjectUnknown }
 
     nonisolated private static func defaultInputDevice() -> AudioDeviceID {
+        defaultDevice(kAudioHardwarePropertyDefaultInputDevice)
+    }
+
+    nonisolated private static func defaultDevice(_ selector: AudioObjectPropertySelector) -> AudioDeviceID {
         var device = AudioDeviceID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice, mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
+            mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device)
         return device
+    }
+
+    /// Aggregate and virtual devices can play through Bluetooth without saying so, and an unknown transport
+    /// can be anything: they count as Bluetooth, since wrongly dropping the engine only costs a slower start.
+    nonisolated private static func mayBeBluetooth(_ device: AudioDeviceID) -> Bool {
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType, mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &transport) == noErr else { return true }
+        return [
+            kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE, kAudioDeviceTransportTypeAggregate,
+            kAudioDeviceTransportTypeVirtual, kAudioDeviceTransportTypeUnknown,
+        ].contains(transport)
     }
 
     /// Maps RMS from -50…0 dBFS to 0…1, the range where speech actually moves the bars.

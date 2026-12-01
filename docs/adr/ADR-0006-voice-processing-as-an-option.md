@@ -1,6 +1,6 @@
 # ADR-0006: Voice processing as an option
 
-**Status:** accepted
+**Status:** superseded by [ADR-0010](ADR-0010-no-idle-voice-engine-with-bluetooth-audio.md)
 
 ## Context
 
