@@ -43,19 +43,21 @@ final class Recorder {
         buffer.reset()
         let tap = Tap(buffer: buffer, onReady: onReady, onLevel: onLevel)
         // Bluetooth headphones take half a second to open their microphone, which records at 16 kHz in
-        // headset mode. The Mac's own is within reach, since the dictation key is. Unlike `mayBeBluetooth`,
-        // aggregate and virtual microphones are kept: they're the user's choice.
-        if let transport = Self.transportType(Self.defaultInputDevice()), Self.bluetoothTransports.contains(transport),
-            !Self.isLidClosed, let builtIn = Self.builtInInputDevice()
-        {
+        // headset mode. The Mac's own is within reach, since the dictation key is. Without it, theirs is opened
+        // the same way: after their switch to headset mode AVAudioEngine can get no audio at all. Unlike
+        // `mayBeBluetooth`, aggregate and virtual microphones are kept: they're the user's choice.
+        let input = Self.defaultInputDevice()
+        if let transport = Self.transportType(input), Self.bluetoothTransports.contains(transport) {
+            let device = (Self.isLidClosed ? nil : Self.builtInInputDevice()) ?? input
             do {
-                let capture = try DeviceCapture(device: builtIn, tap: tap)
+                let capture = try DeviceCapture(device: device, tap: tap)
                 try capture.start()
                 format = capture.format
                 deviceCapture = capture
+                if device == input { logger.notice("Recording from the headphones' microphone") }
                 return
             } catch {
-                logger.error("Can't record from the built-in microphone, using the headphones: \(error, privacy: .public)")
+                logger.error("Can't record from device \(device, privacy: .public) directly: \(error, privacy: .public)")
             }
         }
         let engine: AVAudioEngine

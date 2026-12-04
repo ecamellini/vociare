@@ -17,6 +17,8 @@ While the default input is a Bluetooth device, dictation records from the Mac's 
 
 It's opened directly through a HAL unit, not AVAudioEngine: AVAudioEngine always opens the default input first, even when told to use another device, so the Buds still delayed the first audio to 0.7-2.1 s. Opened directly, the built-in microphone delivers it in 0.1-0.15 s and the earbuds stay in stereo mode during the dictation too.
 
+Without the Mac's microphone (none, or the lid closed), the earbuds' is opened the same way: after their switch to headset mode AVAudioEngine got no audio at all, 3 times out of 3 with the lid closed, while opened directly it delivers audio once the switch is done, about 0.75 s, then 0.1 s while they stay in headset mode.
+
 While the default input or output is a Bluetooth device, dictation records without voice processing, even with **Reduce Background Noise** on. On other devices the option works as in [ADR-0006](ADR-0006-voice-processing-as-an-option.md), with its engine prepared in the background.
 
 The start chime now always waits for the first captured audio, not only with voice processing: with the earbuds' microphone, still used when the Mac's isn't available, it would otherwise play half a second before the microphone records.
