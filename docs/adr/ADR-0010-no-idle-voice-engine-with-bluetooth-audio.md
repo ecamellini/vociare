@@ -1,6 +1,6 @@
 # ADR-0010: No idle voice engine with Bluetooth audio
 
-**Status:** accepted
+**Status:** superseded by [ADR-0011](ADR-0011-macs-microphone-and-no-voice-processing-with-bluetooth-audio.md)
 
 ## Context
 

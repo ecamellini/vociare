@@ -183,14 +183,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func startDictation() {
+        let pressed = ContinuousClock.now
         do {
-            let voiceProcessing = recorder.voiceProcessing
             try recorder.start(
-                // Voice processing can take a second to start: the chime waits so the first words aren't lost.
-                onReady: { [weak self] in if voiceProcessing, self?.isRecording == true { self?.startSound?.play() } },
+                // A microphone can take a while to deliver audio (voice processing, Bluetooth headphones on a Mac
+                // without its own): the chime waits for the first audio, so words spoken right after it aren't lost.
+                onReady: { [weak self] in
+                    guard let self, self.isRecording else { return }
+                    self.startSound?.play()
+                    self.logger.notice("Listening after \(ContinuousClock.now - pressed, privacy: .public)")
+                },
                 onLevel: { [weak self] level in self?.overlay.push(level: level) }
             )
-            if !voiceProcessing { startSound?.play() }
         } catch {
             logger.error("Microphone failed to start: \(error, privacy: .public)")
             // A missing device has its own status line, which clears as soon as one is connected.
