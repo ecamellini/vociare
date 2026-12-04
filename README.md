@@ -4,7 +4,7 @@
 
 Local push-to-talk dictation for macOS. Hold **right Command**, speak, release: the text is pasted where you're typing (**Esc** while holding cancels). It runs entirely on your Mac with NVIDIA's Parakeet model, in 25 European languages; your voice never leaves it. Text goes through the clipboard, which is restored afterwards; a copied password is cleared instead.
 
-From the menu bar icon you can switch the key to right Option or right Control, paste a recent dictation again, reduce background noise, keep the output in the Latin alphabet (the model sometimes slips into Cyrillic or Greek), and set word replacements for names it gets wrong (`cloud code -> Claude Code`).
+From the menu bar icon you can switch the key to right Option or right Control, paste a recent dictation again, reduce background noise (not with Bluetooth headphones, where Vociare records from the Mac's microphone without it), keep the output in the Latin alphabet (the model sometimes slips into Cyrillic or Greek), and set word replacements for names it gets wrong (`cloud code -> Claude Code`).
 
 > **AI-assisted code.** Vociare is vibe-coded: written by an AI coding agent, directed, reviewed and tested by a human.
 

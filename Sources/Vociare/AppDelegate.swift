@@ -186,8 +186,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let pressed = ContinuousClock.now
         do {
             try recorder.start(
-                // Bluetooth headphones take half a second to open their microphone: the chime waits for the
-                // first audio, so words spoken right after it aren't lost.
+                // A microphone can take a while to deliver audio (voice processing, Bluetooth headphones on a Mac
+                // without its own): the chime waits for the first audio, so words spoken right after it aren't lost.
                 onReady: { [weak self] in
                     guard let self, self.isRecording else { return }
                     self.startSound?.play()

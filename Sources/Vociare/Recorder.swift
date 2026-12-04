@@ -1,9 +1,10 @@
 import AVFoundation
 import CoreAudio
 import FluidAudio
+import IOKit
 import os
 
-/// Captures the default microphone into memory and reports its level for the overlay.
+/// Captures the microphone into memory and reports its level for the overlay.
 @MainActor
 final class Recorder {
     private var engine: AVAudioEngine?
@@ -42,14 +43,15 @@ final class Recorder {
         buffer.reset()
         let tap = Tap(buffer: buffer, onReady: onReady, onLevel: onLevel)
         // Bluetooth headphones take half a second to open their microphone, which records at 16 kHz in
-        // headset mode. The Mac's own is within reach, since the dictation key is.
-        if Self.transportType(Self.defaultInputDevice()).map(Self.bluetoothTransports.contains) == true,
-            let builtIn = Self.builtInInputDevice()
+        // headset mode. The Mac's own is within reach, since the dictation key is. Unlike `mayBeBluetooth`,
+        // aggregate and virtual microphones are kept: they're the user's choice.
+        if let transport = Self.transportType(Self.defaultInputDevice()), Self.bluetoothTransports.contains(transport),
+            !Self.isLidClosed, let builtIn = Self.builtInInputDevice()
         {
             do {
                 let capture = try DeviceCapture(device: builtIn, tap: tap)
                 try capture.start()
-                format = AVAudioFormat(standardFormatWithSampleRate: capture.sampleRate, channels: 1)
+                format = capture.format
                 deviceCapture = capture
                 return
             } catch {
@@ -57,7 +59,8 @@ final class Recorder {
             }
         }
         let engine: AVAudioEngine
-        if voiceProcessing, Self.allowsVoiceProcessing {
+        let usesVoiceEngine = voiceProcessing && Self.allowsVoiceProcessing
+        if usesVoiceEngine {
             let device = Self.defaultInputDevice()
             // Not ready yet, or the input device changed since: set it up now.
             if voiceEngine?.device != device { voiceEngine = try VoiceEngine(device: device) }
@@ -66,20 +69,14 @@ final class Recorder {
             // A fresh engine per recording picks up input device changes (e.g. headphones plugged in).
             engine = AVAudioEngine()
         }
-        do {
-            format = try tap.install(on: engine.inputNode)
-        } catch {
-            // No stop follows a failed start, so this is the last chance to drop an engine Bluetooth audio can't keep.
-            if voiceProcessing { prepareVoiceEngine() }
-            throw error
-        }
+        format = try tap.install(on: engine.inputNode)
         do {
             try engine.start()
         } catch {
             // The voice engine is kept for the next try, where a second tap on its node would raise an exception;
             // it's rebuilt, in case its state is what failed.
             engine.inputNode.removeTap(onBus: 0)
-            if voiceProcessing {
+            if usesVoiceEngine {
                 voiceEngine = nil
                 prepareVoiceEngine()
             }
@@ -183,10 +180,9 @@ final class Recorder {
     /// Aggregate and virtual devices can play through Bluetooth without saying so, and an unknown transport
     /// can be anything: they count as Bluetooth, since wrongly doing so only costs the noise reduction.
     nonisolated private static func mayBeBluetooth(_ device: AudioDeviceID) -> Bool {
-        guard let transport = transportType(device) else { return true }
-        return (bluetoothTransports + [
+        (bluetoothTransports + [
             kAudioDeviceTransportTypeAggregate, kAudioDeviceTransportTypeVirtual, kAudioDeviceTransportTypeUnknown,
-        ]).contains(transport)
+        ]).contains(transportType(device) ?? kAudioDeviceTransportTypeUnknown)
     }
 
     nonisolated private static func transportType(_ device: AudioDeviceID) -> UInt32? {
@@ -199,7 +195,7 @@ final class Recorder {
         return transport
     }
 
-    /// The Mac's own microphone; nil on a Mac without one, or a laptop with its lid closed.
+    /// The Mac's own microphone; nil on a Mac without one.
     nonisolated private static func builtInInputDevice() -> AudioDeviceID? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal,
@@ -210,13 +206,23 @@ final class Recorder {
         var devices = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
         guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &devices) == noErr else { return nil }
         return devices.first { device in
+            guard transportType(device) == kAudioDeviceTransportTypeBuiltIn else { return false }
             var streams = AudioObjectPropertyAddress(
                 mSelector: kAudioDevicePropertyStreams, mScope: kAudioObjectPropertyScopeInput,
                 mElement: kAudioObjectPropertyElementMain)
             var streamsSize: UInt32 = 0
             AudioObjectGetPropertyDataSize(device, &streams, 0, nil, &streamsSize)
-            return transportType(device) == kAudioDeviceTransportTypeBuiltIn && streamsSize > 0
+            return streamsSize > 0
         }
+    }
+
+    /// A closed lid cuts the built-in microphone off in hardware, even while it's still listed.
+    nonisolated private static var isLidClosed: Bool {
+        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard root != 0 else { return false }
+        defer { IOObjectRelease(root) }
+        let state = IORegistryEntryCreateCFProperty(root, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)
+        return state?.takeRetainedValue() as? Bool ?? false
     }
 
     /// Maps RMS from -50…0 dBFS to 0…1, the range where speech actually moves the bars.
@@ -249,7 +255,7 @@ private final class Tap: @unchecked Sendable {
     private let buffer: SampleBuffer
     private let onReady: @MainActor () -> Void
     private let onLevel: @MainActor (Float) -> Void
-    // Only touched from the tap block, which runs serially on the audio thread.
+    // Only touched from `receive`, which runs serially: on the tap's thread, or on `DeviceCapture`'s queue.
     private var notifiedReady = false
 
     init(buffer: SampleBuffer, onReady: @escaping @MainActor () -> Void, onLevel: @escaping @MainActor (Float) -> Void) {
@@ -288,9 +294,16 @@ private final class Tap: @unchecked Sendable {
 /// Records one device, mono, through a HAL unit with only its input on. AVAudioEngine always opens the default
 /// input first, even when told to use another device: with Bluetooth headphones that alone takes over half a second.
 private final class DeviceCapture: @unchecked Sendable {
-    let sampleRate: Double
+    let format: AVAudioFormat
     private let unit: AudioUnit
     private let tap: Tap
+    // The render callback runs on the real-time I/O thread: the lock, the growing recording and the main
+    // actor hops in `Tap.receive` happen here instead.
+    private let queue = DispatchQueue(label: "me.ecamel.vociare.capture")
+    // On `queue`. The overlay moves one bar per chunk: about 0.1 s, as an engine's tap delivers, not one
+    // I/O cycle of a few milliseconds.
+    private var pending: [Float] = []
+    private var delivered = false
 
     init(device: AudioDeviceID, tap: Tap) throws {
         var description = AudioComponentDescription(
@@ -313,14 +326,12 @@ private final class DeviceCapture: @unchecked Sendable {
             var hardware = AudioStreamBasicDescription()
             var formatSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
             try Self.check(AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1, &hardware, &formatSize))
-            guard hardware.mSampleRate > 0 else { throw RecorderError.noInputDevice }
-            var mono = AudioStreamBasicDescription(
-                mSampleRate: hardware.mSampleRate, mFormatID: kAudioFormatLinearPCM,
-                mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
-                mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4, mChannelsPerFrame: 1, mBitsPerChannel: 32,
-                mReserved: 0)
+            guard hardware.mSampleRate > 0,
+                let format = AVAudioFormat(standardFormatWithSampleRate: hardware.mSampleRate, channels: 1)
+            else { throw RecorderError.noInputDevice }
+            var mono = format.streamDescription.pointee
             try Self.check(AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &mono, formatSize))
-            sampleRate = hardware.mSampleRate
+            self.format = format
         } catch {
             AudioComponentInstanceDispose(unit)
             throw error
@@ -346,9 +357,23 @@ private final class DeviceCapture: @unchecked Sendable {
         try Self.check(AudioOutputUnitStart(unit))
     }
 
+    /// Returns once all captured audio has reached the tap.
     func stop() {
         AudioOutputUnitStop(unit)
         AudioUnitUninitialize(unit)
+        queue.sync {
+            if !pending.isEmpty { tap.receive(pending) }
+            pending = []
+        }
+    }
+
+    private func deliver(_ samples: [Float]) {
+        pending += samples
+        // The first audio goes out at once, for the start chime.
+        guard !delivered || pending.count >= Int(format.sampleRate / 10) else { return }
+        delivered = true
+        tap.receive(pending)
+        pending = []
     }
 
     private func render(
@@ -362,7 +387,7 @@ private final class DeviceCapture: @unchecked Sendable {
                 mBuffers: AudioBuffer(mNumberChannels: 1, mDataByteSize: frames * 4, mData: pointer.baseAddress))
             return AudioUnitRender(unit, flags, timestamp, bus, frames, &list)
         }
-        if status == noErr { tap.receive(samples) }
+        if status == noErr { queue.async { [self] in deliver(samples) } }
         return status
     }
 

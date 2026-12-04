@@ -13,13 +13,13 @@ Recording without voice processing while its engine was built, then switching to
 
 ## Decision
 
-While the default input is a Bluetooth device, dictation records from the Mac's built-in microphone, if it has one: the dictation key is on the Mac, so the user is within reach of it. Other microphones the user picks are kept.
+While the default input is a Bluetooth device, dictation records from the Mac's built-in microphone, if it has one and the lid is open: the dictation key is on the Mac, so the user is within reach of it. Other microphones the user picks are kept.
 
 It's opened directly through a HAL unit, not AVAudioEngine: AVAudioEngine always opens the default input first, even when told to use another device, so the Buds still delayed the first audio to 0.7-2.1 s. Opened directly, the built-in microphone delivers it in 0.1-0.15 s and the earbuds stay in stereo mode during the dictation too.
 
 While the default input or output is a Bluetooth device, dictation records without voice processing, even with **Reduce Background Noise** on. On other devices the option works as in [ADR-0006](ADR-0006-voice-processing-as-an-option.md), with its engine prepared in the background.
 
-The start chime now always waits for the first captured audio, not only with voice processing: on Bluetooth it would otherwise play half a second before the microphone records.
+The start chime now always waits for the first captured audio, not only with voice processing: with the earbuds' microphone, still used when the Mac's isn't available, it would otherwise play half a second before the microphone records.
 
 Rejected:
 
