@@ -13,30 +13,9 @@ final class Recorder {
     private var configurationObserver: NSObjectProtocol?
     private let buffer = SampleBuffer()
     private let logger = Logger(subsystem: "me.ecamel.vociare", category: "Recorder")
-    // Turning voice processing on takes over a second, so its engine is set up in the background
-    // and kept between recordings. It's never used with Bluetooth audio (see `allowsVoiceProcessing`).
-    private var voiceEngine: VoiceEngine?
-    private var preparingVoiceEngine = false
 
-    var voiceProcessing = false {
-        didSet { voiceProcessing ? prepareVoiceEngine() : (voiceEngine = nil) }
-    }
-
-    init() {
-        // Plugging in or switching headphones must drop or rebuild the kept engine before the next dictation.
-        for selector in [kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice] {
-            var address = AudioObjectPropertyAddress(
-                mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-            let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main) {
-                [weak self] _, _ in
-                MainActor.assumeIsolated {
-                    guard let self, self.voiceProcessing, !self.isRecording else { return }
-                    self.prepareVoiceEngine()
-                }
-            }
-            if status != noErr { logger.error("Can't follow audio device changes: OSStatus \(status, privacy: .public)") }
-        }
-    }
+    /// Reduce Background Noise.
+    var voiceProcessing = false
 
     /// `onReady` fires with the first captured audio.
     func start(onReady: @escaping @MainActor () -> Void, onLevel: @escaping @MainActor (Float) -> Void) throws {
@@ -60,28 +39,23 @@ final class Recorder {
                 logger.error("Can't record from device \(device, privacy: .public) directly: \(error, privacy: .public)")
             }
         }
-        let engine: AVAudioEngine
-        let usesVoiceEngine = voiceProcessing && Self.allowsVoiceProcessing
-        if usesVoiceEngine {
-            let device = Self.defaultInputDevice()
-            // Not ready yet, or the input device changed since: set it up now.
-            if voiceEngine?.device != device { voiceEngine = try VoiceEngine(device: device) }
-            engine = voiceEngine!.engine
-        } else {
-            // A fresh engine per recording picks up input device changes (e.g. headphones plugged in).
-            engine = AVAudioEngine()
+        // A fresh engine per recording picks up input device changes (e.g. headphones plugged in), and no voice
+        // processing engine is kept between dictations: while one exists, even never started, other apps
+        // recording the microphone without voice processing get it about 30 dB quieter.
+        let engine = AVAudioEngine()
+        if usesVoiceProcessing {
+            // About a second; the start chime waits for the first audio.
+            try engine.inputNode.setVoiceProcessingEnabled(true)
+            // By default voice processing turns other audio down while recording.
+            engine.inputNode.voiceProcessingOtherAudioDuckingConfiguration = .init(
+                enableAdvancedDucking: false, duckingLevel: .min)
+            logger.notice("Recording with voice processing")
         }
         format = try tap.install(on: engine.inputNode)
         do {
             try engine.start()
         } catch {
-            // The voice engine is kept for the next try, where a second tap on its node would raise an exception;
-            // it's rebuilt, in case its state is what failed.
             engine.inputNode.removeTap(onBus: 0)
-            if usesVoiceEngine {
-                voiceEngine = nil
-                prepareVoiceEngine()
-            }
             throw error
         }
         // Voice processing's aggregate device can reconfigure right after start, and a device can change
@@ -124,41 +98,34 @@ final class Recorder {
         engine = nil
         deviceCapture?.stop()
         deviceCapture = nil
-        if voiceProcessing { prepareVoiceEngine() }
         return buffer.drain()
     }
 
-    private var isRecording: Bool { engine != nil || deviceCapture != nil }
-
-    private func prepareVoiceEngine() {
-        guard Self.allowsVoiceProcessing else {
-            voiceEngine = nil
-            return
+    /// Bluetooth headphones drop to mono 16 kHz while a voice processing engine exists, even on another
+    /// microphone, and turning one on there delays and cuts the dictation. In a call, the call app would hear
+    /// the user about 30 dB quieter for the whole dictation. Either way dictation goes without it.
+    private var usesVoiceProcessing: Bool {
+        guard voiceProcessing,
+            !Self.mayBeBluetooth(Self.defaultInputDevice()),
+            !Self.mayBeBluetooth(Self.defaultDevice(kAudioHardwarePropertyDefaultOutputDevice))
+        else { return false }
+        guard !Self.isInUseElsewhere(Self.defaultInputDevice()) else {
+            logger.notice("Microphone in use by another app: recording without voice processing")
+            return false
         }
-        let device = Self.defaultInputDevice()
-        // While recording, the stop prepares it.
-        guard !isRecording, !preparingVoiceEngine, voiceEngine?.device != device else { return }
-        preparingVoiceEngine = true
-        Task {
-            let prepared = await Task.detached { try? VoiceEngine(device: device) }.value
-            preparingVoiceEngine = false
-            // While recording, `start()` may have cached a newer engine: the stop prepares again anyway.
-            guard voiceProcessing, !isRecording else { return }
-            if Self.allowsVoiceProcessing, Self.defaultInputDevice() == device {
-                // A dictation in the meantime may have left one that works.
-                if voiceEngine?.device != device { voiceEngine = prepared }
-            } else {
-                // The devices changed while it was being built, and that call found `preparingVoiceEngine` set.
-                prepareVoiceEngine()
-            }
-        }
+        return true
     }
 
-    /// Bluetooth headphones drop to mono 16 kHz while a voice processing engine exists, even an idle one
-    /// on another microphone, and turning one on there delays and cuts the dictation: with Bluetooth audio
-    /// dictation goes without it.
-    private static var allowsVoiceProcessing: Bool {
-        !mayBeBluetooth(defaultInputDevice()) && !mayBeBluetooth(defaultDevice(kAudioHardwarePropertyDefaultOutputDevice))
+    /// Checked before Vociare opens the device, so only other apps count. A failed query counts as in use, since
+    /// wrongly doing so only costs the noise reduction.
+    nonisolated private static func isInUseElsewhere(_ device: AudioDeviceID) -> Bool {
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere, mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &running) == noErr else { return true }
+        return running != 0
     }
 
     /// False on a Mac with no microphone, such as a Mac mini or a closed laptop with none plugged in.
@@ -233,21 +200,6 @@ final class Recorder {
         let rms = sqrt(samples.reduce(0) { $0 + $1 * $1 } / Float(samples.count))
         let db = 20 * log10(max(rms, 1e-7))
         return min(max((db + 50) / 50, 0), 1)
-    }
-}
-
-/// An engine with voice processing on, bound to the input device that was the default when it was set up.
-/// Built off the main thread, then used only on it.
-private struct VoiceEngine: @unchecked Sendable {
-    let engine = AVAudioEngine()
-    let device: AudioDeviceID
-
-    init(device: AudioDeviceID) throws {
-        self.device = device
-        try engine.inputNode.setVoiceProcessingEnabled(true)
-        // By default voice processing turns other audio down while recording.
-        engine.inputNode.voiceProcessingOtherAudioDuckingConfiguration = .init(
-            enableAdvancedDucking: false, duckingLevel: .min)
     }
 }
 
