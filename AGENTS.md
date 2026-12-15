@@ -7,6 +7,7 @@ Menu-bar push-to-talk dictation app (Swift, SwiftPM, no Xcode project). See READ
 - `./scripts/uninstall.sh` must undo everything `install.sh` and the app create (the shared FluidAudio model only when the user agrees); update both together.
 - `Vociare --transcribe <audio file>` exercises the model without the microphone; `Vociare --download-model` prefetches it (install.sh runs it); `Vociare --render-icon <dir>.iconset` renders the icon.
 - Logs: `/usr/bin/log stream --level info --predicate 'subsystem == "me.ecamel.vociare"'` (in zsh, plain `log` is a builtin).
+- Recording must start within about 0.3 s of the key press (the log's "Listening after"): what comes before is lost, so no design may delay it, whatever it buys.
 - The README states the code is AI-assisted; keep that note.
 - Todos are GitHub issues: `gh issue list`.
 

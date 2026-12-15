@@ -13,30 +13,6 @@ final class Recorder {
     private var configurationObserver: NSObjectProtocol?
     private let buffer = SampleBuffer()
     private let logger = Logger(subsystem: "me.ecamel.vociare", category: "Recorder")
-    // Turning voice processing on takes over a second, so its engine is set up in the background
-    // and kept between recordings. It's never used with Bluetooth audio (see `allowsVoiceProcessing`).
-    private var voiceEngine: VoiceEngine?
-    private var preparingVoiceEngine = false
-
-    var voiceProcessing = false {
-        didSet { voiceProcessing ? prepareVoiceEngine() : (voiceEngine = nil) }
-    }
-
-    init() {
-        // Plugging in or switching headphones must drop or rebuild the kept engine before the next dictation.
-        for selector in [kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice] {
-            var address = AudioObjectPropertyAddress(
-                mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-            let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main) {
-                [weak self] _, _ in
-                MainActor.assumeIsolated {
-                    guard let self, self.voiceProcessing, !self.isRecording else { return }
-                    self.prepareVoiceEngine()
-                }
-            }
-            if status != noErr { logger.error("Can't follow audio device changes: OSStatus \(status, privacy: .public)") }
-        }
-    }
 
     /// `onReady` fires with the first captured audio.
     func start(onReady: @escaping @MainActor () -> Void, onLevel: @escaping @MainActor (Float) -> Void) throws {
@@ -44,8 +20,8 @@ final class Recorder {
         let tap = Tap(buffer: buffer, onReady: onReady, onLevel: onLevel)
         // Bluetooth headphones take half a second to open their microphone, which records at 16 kHz in
         // headset mode. The Mac's own is within reach, since the dictation key is. Without it, theirs is opened
-        // the same way: after their switch to headset mode AVAudioEngine can get no audio at all. Unlike
-        // `mayBeBluetooth`, aggregate and virtual microphones are kept: they're the user's choice.
+        // the same way: after their switch to headset mode AVAudioEngine can get no audio at all. Aggregate and
+        // virtual microphones are kept: they're the user's choice.
         let input = Self.defaultInputDevice()
         if let transport = Self.transportType(input), Self.bluetoothTransports.contains(transport) {
             let device = (Self.isLidClosed ? nil : Self.builtInInputDevice()) ?? input
@@ -60,32 +36,11 @@ final class Recorder {
                 logger.error("Can't record from device \(device, privacy: .public) directly: \(error, privacy: .public)")
             }
         }
-        let engine: AVAudioEngine
-        let usesVoiceEngine = voiceProcessing && Self.allowsVoiceProcessing
-        if usesVoiceEngine {
-            let device = Self.defaultInputDevice()
-            // Not ready yet, or the input device changed since: set it up now.
-            if voiceEngine?.device != device { voiceEngine = try VoiceEngine(device: device) }
-            engine = voiceEngine!.engine
-        } else {
-            // A fresh engine per recording picks up input device changes (e.g. headphones plugged in).
-            engine = AVAudioEngine()
-        }
+        // A fresh engine per recording picks up input device changes (e.g. headphones plugged in).
+        let engine = AVAudioEngine()
         format = try tap.install(on: engine.inputNode)
-        do {
-            try engine.start()
-        } catch {
-            // The voice engine is kept for the next try, where a second tap on its node would raise an exception;
-            // it's rebuilt, in case its state is what failed.
-            engine.inputNode.removeTap(onBus: 0)
-            if usesVoiceEngine {
-                voiceEngine = nil
-                prepareVoiceEngine()
-            }
-            throw error
-        }
-        // Voice processing's aggregate device can reconfigure right after start, and a device can change
-        // mid-recording: either stops the engine, which doesn't restart on its own.
+        try engine.start()
+        // A device can change mid-recording, which stops the engine: it doesn't restart on its own.
         configurationObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
         ) { [weak self] _ in
@@ -124,41 +79,7 @@ final class Recorder {
         engine = nil
         deviceCapture?.stop()
         deviceCapture = nil
-        if voiceProcessing { prepareVoiceEngine() }
         return buffer.drain()
-    }
-
-    private var isRecording: Bool { engine != nil || deviceCapture != nil }
-
-    private func prepareVoiceEngine() {
-        guard Self.allowsVoiceProcessing else {
-            voiceEngine = nil
-            return
-        }
-        let device = Self.defaultInputDevice()
-        // While recording, the stop prepares it.
-        guard !isRecording, !preparingVoiceEngine, voiceEngine?.device != device else { return }
-        preparingVoiceEngine = true
-        Task {
-            let prepared = await Task.detached { try? VoiceEngine(device: device) }.value
-            preparingVoiceEngine = false
-            // While recording, `start()` may have cached a newer engine: the stop prepares again anyway.
-            guard voiceProcessing, !isRecording else { return }
-            if Self.allowsVoiceProcessing, Self.defaultInputDevice() == device {
-                // A dictation in the meantime may have left one that works.
-                if voiceEngine?.device != device { voiceEngine = prepared }
-            } else {
-                // The devices changed while it was being built, and that call found `preparingVoiceEngine` set.
-                prepareVoiceEngine()
-            }
-        }
-    }
-
-    /// Bluetooth headphones drop to mono 16 kHz while a voice processing engine exists, even an idle one
-    /// on another microphone, and turning one on there delays and cuts the dictation: with Bluetooth audio
-    /// dictation goes without it.
-    private static var allowsVoiceProcessing: Bool {
-        !mayBeBluetooth(defaultInputDevice()) && !mayBeBluetooth(defaultDevice(kAudioHardwarePropertyDefaultOutputDevice))
     }
 
     /// False on a Mac with no microphone, such as a Mac mini or a closed laptop with none plugged in.
@@ -178,14 +99,6 @@ final class Recorder {
     }
 
     nonisolated private static let bluetoothTransports = [kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE]
-
-    /// Aggregate and virtual devices can play through Bluetooth without saying so, and an unknown transport
-    /// can be anything: they count as Bluetooth, since wrongly doing so only costs the noise reduction.
-    nonisolated private static func mayBeBluetooth(_ device: AudioDeviceID) -> Bool {
-        (bluetoothTransports + [
-            kAudioDeviceTransportTypeAggregate, kAudioDeviceTransportTypeVirtual, kAudioDeviceTransportTypeUnknown,
-        ]).contains(transportType(device) ?? kAudioDeviceTransportTypeUnknown)
-    }
 
     nonisolated private static func transportType(_ device: AudioDeviceID) -> UInt32? {
         var transport: UInt32 = 0
@@ -236,21 +149,6 @@ final class Recorder {
     }
 }
 
-/// An engine with voice processing on, bound to the input device that was the default when it was set up.
-/// Built off the main thread, then used only on it.
-private struct VoiceEngine: @unchecked Sendable {
-    let engine = AVAudioEngine()
-    let device: AudioDeviceID
-
-    init(device: AudioDeviceID) throws {
-        self.device = device
-        try engine.inputNode.setVoiceProcessingEnabled(true)
-        // By default voice processing turns other audio down while recording.
-        engine.inputNode.voiceProcessingOtherAudioDuckingConfiguration = .init(
-            enableAdvancedDucking: false, duckingLevel: .min)
-    }
-}
-
 /// Feeds one recording's buffer from an engine's input node, reinstalled with the new format after a
 /// reconfiguration, or from a `DeviceCapture`.
 private final class Tap: @unchecked Sendable {
@@ -270,8 +168,7 @@ private final class Tap: @unchecked Sendable {
         let format = input.outputFormat(forBus: 0)
         // With no input device the format is empty, and installing a tap on it raises an exception.
         guard format.sampleRate > 0, format.channelCount > 0 else { throw RecorderError.noInputDevice }
-        // Voice processing adds channels and puts the cleaned voice in the first; reading channel 0
-        // through floatChannelData only works on non-interleaved float.
+        // Only the first channel is recorded; reading it through floatChannelData only works on non-interleaved float.
         guard format.commonFormat == .pcmFormatFloat32, !format.isInterleaved else { throw RecorderError.unsupportedFormat }
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [self] pcm, _ in
             guard let channel = pcm.floatChannelData?[0] else { return }

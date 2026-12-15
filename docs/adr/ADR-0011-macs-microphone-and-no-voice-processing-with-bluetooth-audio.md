@@ -1,6 +1,6 @@
 # ADR-0011: The Mac's microphone and no voice processing with Bluetooth audio
 
-**Status:** accepted
+**Status:** superseded by [ADR-0012](ADR-0012-no-voice-processing.md)
 
 ## Context
 
