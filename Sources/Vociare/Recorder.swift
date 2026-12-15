@@ -14,17 +14,14 @@ final class Recorder {
     private let buffer = SampleBuffer()
     private let logger = Logger(subsystem: "me.ecamel.vociare", category: "Recorder")
 
-    /// Reduce Background Noise.
-    var voiceProcessing = false
-
     /// `onReady` fires with the first captured audio.
     func start(onReady: @escaping @MainActor () -> Void, onLevel: @escaping @MainActor (Float) -> Void) throws {
         buffer.reset()
         let tap = Tap(buffer: buffer, onReady: onReady, onLevel: onLevel)
         // Bluetooth headphones take half a second to open their microphone, which records at 16 kHz in
         // headset mode. The Mac's own is within reach, since the dictation key is. Without it, theirs is opened
-        // the same way: after their switch to headset mode AVAudioEngine can get no audio at all. Unlike
-        // `mayBeBluetooth`, aggregate and virtual microphones are kept: they're the user's choice.
+        // the same way: after their switch to headset mode AVAudioEngine can get no audio at all. Aggregate and
+        // virtual microphones are kept: they're the user's choice.
         let input = Self.defaultInputDevice()
         if let transport = Self.transportType(input), Self.bluetoothTransports.contains(transport) {
             let device = (Self.isLidClosed ? nil : Self.builtInInputDevice()) ?? input
@@ -39,21 +36,11 @@ final class Recorder {
                 logger.error("Can't record from device \(device, privacy: .public) directly: \(error, privacy: .public)")
             }
         }
-        // A fresh engine per recording picks up input device changes (e.g. headphones plugged in), and releases
-        // voice processing when the dictation ends.
+        // A fresh engine per recording picks up input device changes (e.g. headphones plugged in).
         let engine = AVAudioEngine()
-        if usesVoiceProcessing(input: input) {
-            // About a second; the start chime waits for the first audio.
-            try engine.inputNode.setVoiceProcessingEnabled(true)
-            // By default voice processing turns other audio down while recording.
-            engine.inputNode.voiceProcessingOtherAudioDuckingConfiguration = .init(
-                enableAdvancedDucking: false, duckingLevel: .min)
-            logger.notice("Recording with voice processing")
-        }
         format = try tap.install(on: engine.inputNode)
         try engine.start()
-        // Voice processing's aggregate device can reconfigure right after start, and a device can change
-        // mid-recording: either stops the engine, which doesn't restart on its own.
+        // A device can change mid-recording, which stops the engine: it doesn't restart on its own.
         configurationObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
         ) { [weak self] _ in
@@ -95,55 +82,6 @@ final class Recorder {
         return buffer.drain()
     }
 
-    /// Bluetooth headphones drop to mono 16 kHz while a voice processing engine exists, even on another
-    /// microphone, and turning one on there delays and cuts the dictation. In a call, the call app would hear
-    /// the user about 30 dB quieter for the whole dictation. Either way dictation goes without it.
-    private func usesVoiceProcessing(input: AudioDeviceID) -> Bool {
-        guard voiceProcessing, !Self.mayBeBluetooth(input),
-            !Self.mayBeBluetooth(Self.defaultDevice(kAudioHardwarePropertyDefaultOutputDevice))
-        else { return false }
-        guard !Self.isRecordedElsewhere(input) else {
-            logger.notice("Microphone in use by another app: recording without voice processing")
-            return false
-        }
-        return true
-    }
-
-    /// Per process rather than the device's "running somewhere", which playback alone sets on a headset that is
-    /// one device for both directions. Processes recording no device, such as Siri's listener, don't count.
-    /// A failed query counts as in use, since wrongly doing so only costs the noise reduction.
-    nonisolated private static func isRecordedElsewhere(_ device: AudioDeviceID) -> Bool {
-        guard let processes = objectList(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList)
-        else { return true }
-        return processes.contains { process in
-            var pid: pid_t = 0
-            var running: UInt32 = 0
-            guard property(process, kAudioProcessPropertyPID, &pid), pid != getpid() else { return false }
-            guard property(process, kAudioProcessPropertyIsRunningInput, &running) else { return true }
-            return running != 0
-                && objectList(process, kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeInput)?.contains(device) != false
-        }
-    }
-
-    nonisolated private static func property<T>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _ value: inout T) -> Bool {
-        var size = UInt32(MemoryLayout<T>.size)
-        var address = AudioObjectPropertyAddress(
-            mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        return AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr
-    }
-
-    nonisolated private static func objectList(
-        _ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
-        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal
-    ) -> [AudioObjectID]? {
-        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(object, &address, 0, nil, &size) == noErr else { return nil }
-        var objects = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
-        guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &objects) == noErr else { return nil }
-        return objects
-    }
-
     /// False on a Mac with no microphone, such as a Mac mini or a closed laptop with none plugged in.
     static var hasInputDevice: Bool { defaultInputDevice() != kAudioObjectUnknown }
 
@@ -161,14 +99,6 @@ final class Recorder {
     }
 
     nonisolated private static let bluetoothTransports = [kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE]
-
-    /// Aggregate and virtual devices can play through Bluetooth without saying so, and an unknown transport
-    /// can be anything: they count as Bluetooth, since wrongly doing so only costs the noise reduction.
-    nonisolated private static func mayBeBluetooth(_ device: AudioDeviceID) -> Bool {
-        (bluetoothTransports + [
-            kAudioDeviceTransportTypeAggregate, kAudioDeviceTransportTypeVirtual, kAudioDeviceTransportTypeUnknown,
-        ]).contains(transportType(device) ?? kAudioDeviceTransportTypeUnknown)
-    }
 
     nonisolated private static func transportType(_ device: AudioDeviceID) -> UInt32? {
         var transport: UInt32 = 0
@@ -238,8 +168,7 @@ private final class Tap: @unchecked Sendable {
         let format = input.outputFormat(forBus: 0)
         // With no input device the format is empty, and installing a tap on it raises an exception.
         guard format.sampleRate > 0, format.channelCount > 0 else { throw RecorderError.noInputDevice }
-        // Voice processing adds channels and puts the cleaned voice in the first; reading channel 0
-        // through floatChannelData only works on non-interleaved float.
+        // Only the first channel is recorded; reading it through floatChannelData only works on non-interleaved float.
         guard format.commonFormat == .pcmFormatFloat32, !format.isInterleaved else { throw RecorderError.unsupportedFormat }
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [self] pcm, _ in
             guard let channel = pcm.floatChannelData?[0] else { return }

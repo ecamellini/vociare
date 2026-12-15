@@ -22,8 +22,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let keyItem = NSMenuItem(title: "Dictation Key", action: nil, keyEquivalent: "")
     private static let dictationKeyKey = "dictationKey"
     private lazy var loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
-    private lazy var noiseItem = NSMenuItem(title: "Reduce Background Noise", action: #selector(toggleVoiceProcessing), keyEquivalent: "")
-    private static let voiceProcessingKey = "voiceProcessing"
     private lazy var latinItem = NSMenuItem(title: "Latin Alphabet Only", action: #selector(toggleLatinScriptOnly), keyEquivalent: "")
     static let latinScriptOnlyKey = "latinScriptOnly"
     private lazy var replacementsItem = NSMenuItem(title: "Edit Replacements…", action: #selector(editReplacements), keyEquivalent: "")
@@ -60,8 +58,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return item
         }
         menu.addItem(keyItem)
-        noiseItem.target = self
-        menu.addItem(noiseItem)
         latinItem.target = self
         latinItem.toolTip = "Drop Cyrillic and Greek letters, which the model sometimes writes for Latin-script languages"
         menu.addItem(latinItem)
@@ -77,7 +73,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
         AVCaptureDevice.requestAccess(for: .audio) { _ in }
-        recorder.voiceProcessing = UserDefaults.standard.bool(forKey: Self.voiceProcessingKey)
         hotkey.key = UserDefaults.standard.string(forKey: Self.dictationKeyKey).flatMap { DictationKey(rawValue: $0) } ?? .rightCommand
         hotkey.start()
     }
@@ -106,7 +101,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             : microphoneFailed ? "The microphone didn't start: check Sound → Input"
             : "Hold \(hotkey.key.name) to dictate · " + modelStatus
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        noiseItem.state = UserDefaults.standard.bool(forKey: Self.voiceProcessingKey) ? .on : .off
         latinItem.state = UserDefaults.standard.bool(forKey: Self.latinScriptOnlyKey) ? .on : .off
         for item in keyItem.submenu?.items ?? [] {
             item.state = item.representedObject as? String == hotkey.key.rawValue ? .on : .off
@@ -150,11 +144,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.set(raw, forKey: Self.dictationKeyKey)
     }
 
-    @objc private func toggleVoiceProcessing() {
-        recorder.voiceProcessing.toggle()
-        UserDefaults.standard.set(recorder.voiceProcessing, forKey: Self.voiceProcessingKey)
-    }
-
     @objc private func toggleLatinScriptOnly() {
         let defaults = UserDefaults.standard
         defaults.set(!defaults.bool(forKey: Self.latinScriptOnlyKey), forKey: Self.latinScriptOnlyKey)
@@ -186,7 +175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let pressed = ContinuousClock.now
         do {
             try recorder.start(
-                // A microphone can take a while to deliver audio (voice processing, Bluetooth headphones on a Mac
+                // A microphone can take a while to deliver audio (Bluetooth headphones on a Mac
                 // without its own): the chime waits for the first audio, so words spoken right after it aren't lost.
                 onReady: { [weak self] in
                     guard let self, self.isRecording else { return }
