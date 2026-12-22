@@ -98,6 +98,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             !hotkey.isRunning ? "Needs Accessibility permission"
             : AVCaptureDevice.authorizationStatus(for: .audio) != .authorized ? "Needs Microphone permission"
             : !Recorder.hasInputDevice ? "No microphone connected"
+            : Recorder.isInputCutOffByLid ? "Lid closed: open it or connect a microphone"
             : microphoneFailed ? "The microphone didn't start: check Sound → Input"
             : "Hold \(hotkey.key.name) to dictate · " + modelStatus
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
@@ -186,8 +187,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             )
         } catch {
             logger.error("Microphone failed to start: \(error, privacy: .public)")
-            // A missing device has its own status line, which clears as soon as one is connected.
-            microphoneFailed = (error as? RecorderError) != .noInputDevice
+            // A missing device and a closed lid have their own status lines, which clear once that's fixed.
+            microphoneFailed = ![.noInputDevice, .lidClosed].contains(error as? RecorderError)
             // Otherwise holding the key does nothing at all; the menu's first line says why.
             NSSound.beep()
             return

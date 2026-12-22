@@ -36,6 +36,7 @@ final class Recorder {
                 logger.error("Can't record from device \(device, privacy: .public) directly: \(error, privacy: .public)")
             }
         }
+        guard !Self.isInputCutOffByLid else { throw RecorderError.lidClosed }
         // A fresh engine per recording picks up input device changes (e.g. headphones plugged in).
         let engine = AVAudioEngine()
         format = try tap.install(on: engine.inputNode)
@@ -84,6 +85,20 @@ final class Recorder {
 
     /// False on a Mac with no microphone, such as a Mac mini or a closed laptop with none plugged in.
     static var hasInputDevice: Bool { defaultInputDevice() != kAudioObjectUnknown }
+
+    /// True when recording would only capture silence: the default input is the Mac's own microphone and the lid is closed.
+    static var isInputCutOffByLid: Bool { isLidClosed && isInternalMicrophone(defaultInputDevice()) }
+
+    /// Transport alone doesn't tell: a microphone in the headphone jack is built-in too, and works with the lid closed.
+    nonisolated private static func isInternalMicrophone(_ device: AudioDeviceID) -> Bool {
+        var source: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDataSource, mScope: kAudioObjectPropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &source) == noErr else { return false }
+        return source == 0x696D_6963  // 'imic'
+    }
 
     nonisolated private static func defaultInputDevice() -> AudioDeviceID {
         defaultDevice(kAudioHardwarePropertyDefaultInputDevice)
@@ -297,6 +312,7 @@ private final class DeviceCapture: @unchecked Sendable {
 
 enum RecorderError: Error {
     case noInputDevice
+    case lidClosed
     case unsupportedFormat
 }
 
